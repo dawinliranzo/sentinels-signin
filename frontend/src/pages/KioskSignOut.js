@@ -86,16 +86,8 @@ export default function KioskSignOut() {
           const r = await api.post('/visits/staff-checkin', { org_id: orgId, host_id: token.slice(6), direction: 'out', device_id: localStorage.getItem('kiosk_device_id') || undefined, });
           if (r.data.action === 'no_open_visit') throw new Error('no active visit');
         } else {
-          // Pre-registration QR: find the person's active visit and check it out
-          const v = await api.get(`/pre-registered/validate-qr/${token}`);
-          const visitor = v.data.visitor;
-          if (visitor.org_id !== orgId) throw new Error('wrong org');
-          const matches = await api.get(`/visits/active/public/${orgId}?search=${encodeURIComponent(visitor.email || visitor.first_name)}`);
-          const mine = (matches.data || []).find(x =>
-            (visitor.email && x.visitor_email?.toLowerCase() === visitor.email.toLowerCase()) ||
-            (x.visitor_first_name === visitor.first_name && x.visitor_last_name === visitor.last_name));
-          if (!mine) throw new Error('no active visit');
-          await api.post('/visits/public/check-out', { visit_id: mine.id, org_id: orgId });
+          // Invitation QR: the server finds the visit that belongs to it
+          await api.post('/visits/public/check-out', { qr_token: token, org_id: orgId });
         }
         setScanMode(false);
         setDone(true);
@@ -122,7 +114,9 @@ export default function KioskSignOut() {
     return () => {
       cancelled = true;
       if (scannerRef.current) {
-        scannerRef.current.stop().catch(() => {});
+        // stop() throws at once when the scan already stopped the camera; left
+        // uncaught here, that blanks the whole kiosk
+        try { scannerRef.current.stop().catch(() => {}); } catch (e) { /* already stopped */ }
         scannerRef.current = null;
       }
     };
@@ -143,7 +137,7 @@ export default function KioskSignOut() {
   const loadVisitors = async (searchTerm) => {
     setLoading(true);
     try {
-      const res = await api.get(`/visits/active/public/${orgId}?search=${searchTerm}`);
+      const res = await api.get(`/visits/active/public/${orgId}?search=${encodeURIComponent(searchTerm)}`);
       setVisitors(res.data || []);
     } catch (err) {
       console.error('Failed to load visitors:', err);
@@ -337,7 +331,7 @@ export default function KioskSignOut() {
           }}>
             <Search size={48} color="rgba(255,255,255,0.3)" style={{ marginBottom: 16 }} />
             <p style={{ color: 'rgba(255,255,255,0.7)', fontSize: 16, margin: 0 }}>
-              Type at least 2 letters of your name or badge number to find your visit
+              Type at least 2 letters of your name, or the last 4 digits of your badge number
             </p>
           </div>
         )}
@@ -367,6 +361,12 @@ export default function KioskSignOut() {
               Visitors will appear here after they check in
             </p>
           </div>
+        )}
+
+        {visitors.length >= 10 && (
+          <p style={{ color: 'rgba(255,255,255,0.7)', fontSize: 15, margin: 0, textAlign: 'center' }}>
+            Only the 10 latest matches are shown. Type more of your name if you don't see yours.
+          </p>
         )}
 
         {visitors.map(v => (
