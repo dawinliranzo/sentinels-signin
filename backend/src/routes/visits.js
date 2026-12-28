@@ -7,6 +7,7 @@ const { checkVisitCap } = require('../utils/limits');
 const { getFlagsForVisitor } = require('./flags');
 const { getCardForTap, getStaffCardGlobal } = require('./rfid');
 const { raiseSecurityAlert } = require('../utils/security');
+const { isUuid, kioskVisit, resolveHostChoice } = require('../utils/kioskPublic');
 
 // Neutral message shown at the kiosk when anti-passback refuses an entry.
 // NEVER say why — the person holding a borrowed badge must learn nothing.
@@ -250,26 +251,31 @@ The visitor agrees not to disclose, copy, photograph, record, or share any such 
 This agreement takes effect upon signing and remains in effect after the visit ends.`;
 
 // PUBLIC ENDPOINTS (must come BEFORE authenticated routes with params)
+// Kiosk sign-out search. Works without a sign-in, so it never lists everyone on
+// site: it needs 2 letters of a name, a whole badge number or its last 4 digits,
+// and returns at most 10 people with only what the screen shows.
+const SIGN_OUT_RESULTS = 10;
 router.get('/active/public/:orgId', async (req, res) => {
   try {
-    const { search } = req.query;
-    let query = `
-      SELECT v.*, 
-        h.first_name as host_first_name, h.last_name as host_last_name
-      FROM visits v
-      LEFT JOIN hosts h ON v.host_id = h.id
-      WHERE v.org_id = $1 AND v.status = 'checked_in'
-    `;
-    const params = [req.params.orgId];
+    const search = String(req.query.search || '').trim().replace(/\s+/g, ' ');
+    if (search.length < 2) return res.json([]);
 
-    if (search) {
-      query += ` AND (v.visitor_first_name ILIKE $2 OR v.visitor_last_name ILIKE $2 OR v.badge_number ILIKE $2)`;
-      params.push(`%${search}%`);
-    }
+    // Badge numbers start with the date, so a partial match on them would
+    // return everyone who came in that day
+    const badge = /^(\d{6}-)?\d{4}$/.test(search) ? search : null;
+    const name = /\p{L}/u.test(search) ? `%${search.replace(/[\\%_]/g, '\\$&')}%` : null;
+    if (!badge && !name) return res.json([]);
 
-    query += ` ORDER BY v.checked_in_at DESC`;
-
-    const result = await db.query(query, params);
+    const result = await db.query(
+      `SELECT id, visitor_first_name, visitor_last_name, visitor_company, badge_number, checked_in_at
+       FROM visits
+       WHERE org_id = $1 AND status = 'checked_in'
+         AND (visitor_first_name ILIKE $2 OR visitor_last_name ILIKE $2
+              OR (visitor_first_name || ' ' || visitor_last_name) ILIKE $2
+              OR badge_number = $3 OR RIGHT(badge_number, 5) = '-' || $3)
+       ORDER BY checked_in_at DESC LIMIT ${SIGN_OUT_RESULTS}`,
+      [req.params.orgId, name, badge]
+    );
     res.json(result.rows);
   } catch (err) {
     console.error('Public active visits error:', err);
@@ -277,20 +283,22 @@ router.get('/active/public/:orgId', async (req, res) => {
   }
 });
 
-// PUBLIC kiosk check-out (no auth — verifies the visit belongs to the given org instead)
+// PUBLIC kiosk check-out (no auth). Either the visit picked from the search, or
+// the invitation QR the visitor arrived with; both must belong to the given org.
 router.post('/public/check-out', async (req, res) => {
   try {
-    const { visit_id, org_id } = req.body;
-    if (!visit_id || !org_id) {
+    const { visit_id, qr_token, org_id } = req.body;
+    if ((!visit_id && !qr_token) || !org_id) {
       return res.status(400).json({ error: 'visit_id and org_id are required' });
     }
 
     const result = await db.query(`
       UPDATE visits 
       SET status = 'checked_out', checked_out_at = NOW(), check_out_notes = $3
-      WHERE id = $1 AND org_id = $2 AND status = 'checked_in'
+      WHERE org_id = $2 AND status = 'checked_in'
+        AND ${visit_id ? 'id = $1' : 'pre_reg_id = (SELECT id FROM pre_registered_visitors WHERE qr_code = $1 AND org_id = $2)'}
       RETURNING *
-    `, [visit_id, org_id, 'Kiosk self check-out']);
+    `, [visit_id || String(qr_token), org_id, 'Kiosk self check-out']);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Visit not found or already checked out' });
@@ -304,7 +312,7 @@ router.post('/public/check-out', async (req, res) => {
         console.error('Failed to update pre-registration status:', preErr);
       }
     }
-    res.json({ success: true, visit: checkedOutVisit });
+    res.json({ success: true, visit: kioskVisit(checkedOutVisit) });
   } catch (err) {
     console.error('Public check-out error:', err);
     res.status(500).json({ error: 'Check-out failed' });
@@ -317,6 +325,9 @@ router.post('/staff-checkin', async (req, res) => {
     const { org_id, host_id, device_id } = req.body;
     if (!org_id || !host_id) {
       return res.status(400).json({ error: 'org_id and host_id are required' });
+    }
+    if (!isUuid(host_id)) {
+      return res.status(404).json({ error: 'Badge not recognized for this kiosk' });
     }
 
     let host, crossOrg = false;
@@ -367,7 +378,7 @@ router.post('/staff-checkin', async (req, res) => {
 
     if (direction === 'out') {
       if (!openVisit) {
-        return res.json({ action: 'no_open_visit', name: host.first_name, photo: host.photo_data || null });
+        return res.json({ action: 'no_open_visit', name: host.first_name });
       }
       const out = await db.query(
         `UPDATE visits SET status = 'checked_out', checked_out_at = NOW(), check_out_notes = 'Staff badge check-out'
@@ -377,9 +388,7 @@ router.post('/staff-checkin', async (req, res) => {
       return res.json({
         action: 'checked_out',
         name: host.first_name,
-        photo: host.photo_data || null,
-        notes: host.notes || null,
-        visit: out.rows[0]
+        visit: kioskVisit(out.rows[0])
       });
     }
 
@@ -395,7 +404,7 @@ router.post('/staff-checkin', async (req, res) => {
         name: host.first_name,
         photo: host.photo_data || null,
         badge: openVisit.badge_number,
-        visit: openVisit
+        visit: kioskVisit(openVisit)
       });
     }
 
@@ -424,8 +433,7 @@ router.post('/staff-checkin', async (req, res) => {
         action: 'checked_out',
         name: host.first_name,
         photo: host.photo_data || null,
-        notes: host.notes || null,
-        visit: out.rows[0]
+        visit: kioskVisit(out.rows[0])
       });
     }
 
@@ -453,9 +461,8 @@ router.post('/staff-checkin', async (req, res) => {
       action: 'checked_in',
       name: host.first_name,
       photo: host.photo_data || null,
-      notes: host.notes || null,
       badge: ins.rows[0].badge_number,
-      visit: ins.rows[0]
+      visit: kioskVisit(ins.rows[0])
     });
     notifyGenericWebhook(org_id, 'staff.checkin', {
       visit_id: ins.rows[0].id,
@@ -543,7 +550,7 @@ router.post('/fv-checkin', async (req, res) => {
         `UPDATE visits SET status = 'checked_out', checked_out_at = NOW() WHERE id = $1 RETURNING *`,
         [openVisit.id]
       );
-      return res.json({ action: 'checked_out', name: fvRow.first_name, code: fvRow.code, visit: out.rows[0] });
+      return res.json({ action: 'checked_out', name: fvRow.first_name, code: fvRow.code, visit: kioskVisit(out.rows[0]) });
     }
 
     if (direction === 'in' && openVisit) {
@@ -553,7 +560,7 @@ router.post('/fv-checkin', async (req, res) => {
         alertPassback(org_id, fvName, { kind: 'double_entry', visit: openVisit, ageMin: Math.max(1, Math.round(ageMs / 60000)) }, 'frequent_badge').catch(() => {});
         return res.status(409).json({ error: PASSBACK_MESSAGE, code: 'PASSBACK' });
       }
-      return res.json({ action: 'already_in', name: fvRow.first_name, code: fvRow.code, badge: openVisit.badge_number, visit: openVisit });
+      return res.json({ action: 'already_in', name: fvRow.first_name, code: fvRow.code, badge: openVisit.badge_number, visit: kioskVisit(openVisit) });
     }
 
     if (apm > 0) {
@@ -576,7 +583,7 @@ router.post('/fv-checkin', async (req, res) => {
         `UPDATE visits SET status = 'checked_out', checked_out_at = NOW() WHERE id = $1 RETURNING *`,
         [openVisit.id]
       );
-      return res.json({ action: 'checked_out', name: fvRow.first_name, code: fvRow.code, visit: out.rows[0] });
+      return res.json({ action: 'checked_out', name: fvRow.first_name, code: fvRow.code, visit: kioskVisit(out.rows[0]) });
     }
 
     const cap = await checkVisitCap(org_id);
@@ -610,7 +617,7 @@ router.post('/fv-checkin', async (req, res) => {
       ['Badge', ins.rows[0].badge_number],
       ['Time', new Date().toLocaleString()],
     ]).catch(() => {});
-    res.json({ action: 'checked_in', name: fvRow.first_name, code: fvRow.code, badge: ins.rows[0].badge_number, visit: ins.rows[0] });
+    res.json({ action: 'checked_in', name: fvRow.first_name, code: fvRow.code, badge: ins.rows[0].badge_number, visit: kioskVisit(ins.rows[0]) });
   } catch (err) {
     console.error('FV check-in error:', err);
     res.status(500).json({ error: 'Badge scan failed', details: err.message });
@@ -677,14 +684,14 @@ router.post('/rfid-tap', async (req, res) => {
       if (direction === 'out') {
         // EXIT screen: sign out if on site — never blocked, never signs in
         if (!openVisit) {
-          return res.json({ action: 'no_open_visit', card_type: 'staff', name: p.first_name, photo: p.photo_data || null });
+          return res.json({ action: 'no_open_visit', card_type: 'staff', name: p.first_name });
         }
         const out = await db.query(
           `UPDATE visits SET status = 'checked_out', checked_out_at = NOW(), check_out_notes = 'Staff badge check-out'
            WHERE id = $1 RETURNING *`,
           [openVisit.id]
         );
-        return res.json({ action: 'checked_out', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, notes: p.notes || null, visit: out.rows[0] });
+        return res.json({ action: 'checked_out', card_type: 'staff', name: p.first_name, visit: kioskVisit(out.rows[0]) });
       }
 
       if (direction === 'in' && openVisit) {
@@ -694,7 +701,7 @@ router.post('/rfid-tap', async (req, res) => {
           alertPassback(org_id, staffName, { kind: 'double_entry', visit: openVisit, ageMin: Math.max(1, Math.round(ageMs / 60000)) }, 'rfid_staff').catch(() => {});
           return res.status(409).json({ error: PASSBACK_MESSAGE, code: 'PASSBACK' });
         }
-        return res.json({ action: 'already_in', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, badge: openVisit.badge_number, visit: openVisit });
+        return res.json({ action: 'already_in', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, badge: openVisit.badge_number, visit: kioskVisit(openVisit) });
       }
 
       if (apm > 0) {
@@ -716,7 +723,7 @@ router.post('/rfid-tap', async (req, res) => {
            WHERE id = $1 RETURNING *`,
           [openVisit.id]
         );
-        return res.json({ action: 'checked_out', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, notes: p.notes || null, visit: out.rows[0] });
+        return res.json({ action: 'checked_out', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, visit: kioskVisit(out.rows[0]) });
       }
       const cap = await checkVisitCap(org_id);
       if (!cap.allowed) {
@@ -736,7 +743,7 @@ router.post('/rfid-tap', async (req, res) => {
           ? [org_id, null, null, p.first_name, p.last_name, staffEmail, p.phone || null, p.department || 'Staff', crossOrg ? 'Employee check-in (other location)' : 'Employee check-in', badgeNum, deviceId]
           : [org_id, null, null, p.first_name, p.last_name, staffEmail, p.phone || null, p.department || 'Staff', crossOrg ? 'Employee check-in (other location)' : 'Employee check-in', badgeNum]
       );
-      return res.json({ action: 'checked_in', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, notes: p.notes || null, badge: ins.rows[0].badge_number, visit: ins.rows[0] });
+      return res.json({ action: 'checked_in', card_type: 'staff', name: p.first_name, photo: p.photo_data || null, badge: ins.rows[0].badge_number, visit: kioskVisit(ins.rows[0]) });
     }
 
     // ─── Frequent-visitor toggle (same rules as the FV: QR badge) ───
@@ -766,7 +773,7 @@ router.post('/rfid-tap', async (req, res) => {
         `UPDATE visits SET status = 'checked_out', checked_out_at = NOW() WHERE id = $1 RETURNING *`,
         [openVisit.id]
       );
-      return res.json({ action: 'checked_out', card_type: 'frequent', name: p.first_name, code: p.code, visit: out.rows[0] });
+      return res.json({ action: 'checked_out', card_type: 'frequent', name: p.first_name, code: p.code, visit: kioskVisit(out.rows[0]) });
     }
 
     if (direction === 'in' && openVisit) {
@@ -776,7 +783,7 @@ router.post('/rfid-tap', async (req, res) => {
         alertPassback(org_id, fvName, { kind: 'double_entry', visit: openVisit, ageMin: Math.max(1, Math.round(ageMs / 60000)) }, 'rfid_frequent').catch(() => {});
         return res.status(409).json({ error: PASSBACK_MESSAGE, code: 'PASSBACK' });
       }
-      return res.json({ action: 'already_in', card_type: 'frequent', name: p.first_name, code: p.code, badge: openVisit.badge_number, visit: openVisit });
+      return res.json({ action: 'already_in', card_type: 'frequent', name: p.first_name, code: p.code, badge: openVisit.badge_number, visit: kioskVisit(openVisit) });
     }
 
     if (apm > 0) {
@@ -797,7 +804,7 @@ router.post('/rfid-tap', async (req, res) => {
         `UPDATE visits SET status = 'checked_out', checked_out_at = NOW() WHERE id = $1 RETURNING *`,
         [openVisit.id]
       );
-      return res.json({ action: 'checked_out', card_type: 'frequent', name: p.first_name, code: p.code, visit: out.rows[0] });
+      return res.json({ action: 'checked_out', card_type: 'frequent', name: p.first_name, code: p.code, visit: kioskVisit(out.rows[0]) });
     }
     const cap = await checkVisitCap(org_id);
     if (!cap.allowed) {
@@ -817,7 +824,7 @@ router.post('/rfid-tap', async (req, res) => {
         ? [org_id, null, null, p.first_name, p.last_name, p.email || null, p.phone || null, p.company || null, 'Frequent visit', badgeNum, deviceId]
         : [org_id, null, null, p.first_name, p.last_name, p.email || null, p.phone || null, p.company || null, 'Frequent visit', badgeNum]
     );
-    res.json({ action: 'checked_in', card_type: 'frequent', name: p.first_name, code: p.code, badge: ins.rows[0].badge_number, visit: ins.rows[0] });
+    res.json({ action: 'checked_in', card_type: 'frequent', name: p.first_name, code: p.code, badge: ins.rows[0].badge_number, visit: kioskVisit(ins.rows[0]) });
   } catch (err) {
     console.error('RFID tap error:', err);
     res.status(500).json({ error: 'Card tap failed', details: err.message });
@@ -1073,6 +1080,25 @@ router.post('/check-in', async (req, res) => {
     }
     // ─── END NDA ───
 
+    // ─── INVITATION: the kiosk only receives what it shows, so contact details,
+    // host and visitor type come from the invitation itself ───
+    if (pre_reg_id) {
+      const invited = isUuid(pre_reg_id)
+        ? (await db.query('SELECT * FROM pre_registered_visitors WHERE id = $1 AND org_id = $2', [pre_reg_id, org_id])).rows[0]
+        : null;
+      if (!invited) return res.status(400).json({ error: 'Invalid or expired QR code' });
+      email = email || (invited.email || '').trim().toLowerCase();
+      phone = phone || (invited.phone || '').trim();
+      company = company || (invited.company || '').trim();
+      purpose = purpose || (invited.purpose || '').trim();
+      visitor_type_id = visitor_type_id || invited.visitor_type_id;
+      host_id = (host_id && await resolveHostChoice(org_id, host_id)) || invited.host_id;
+    } else if (host_id) {
+      host_id = await resolveHostChoice(org_id, host_id);
+      if (!host_id) return res.status(400).json({ error: 'Please choose who you are visiting again.' });
+    }
+    // ─── END INVITATION ───
+
     // ─── AUTO-LINK: kiosk check-in without QR -> match a pre-registration ───
     let linkedPreRegId = pre_reg_id;
     if (!linkedPreRegId) {
@@ -1122,7 +1148,7 @@ router.post('/check-in', async (req, res) => {
             { person: `${first_name} ${last_name}`, kind: 'double_entry', method: sign_in_method, visit_id: existing.id });
           return res.status(409).json({ error: PASSBACK_MESSAGE, code: 'PASSBACK' });
         }
-        return res.json({ ...existing, already_checked_in: true, message: `Already checked in — badge ${existing.badge_number}` });
+        return res.json({ ...kioskVisit(existing), already_checked_in: true, message: `Already checked in — badge ${existing.badge_number}` });
       }
     } catch (dupErr) {
       console.error('Duplicate check failed (continuing):', dupErr);
@@ -1387,15 +1413,12 @@ router.post('/check-in', async (req, res) => {
 
     res.status(201).json({
       success: true,
-      visit: visit,
+      visit: kioskVisit(visit),
       badge_number: badgeNum,
       print_badge: shouldPrintBadge,
       // Group check-in: the rest of the party, each with their own badge
       companions: companionVisits,
       group_id: groupId,
-      // Only the severity reaches the kiosk so staff get a heads-up —
-      // the note text itself stays private to the admin dashboard.
-      flag_severity: visitorFlags[0]?.severity || null,
       message: 'Check-in successful'
     });
   } catch (err) {

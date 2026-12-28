@@ -252,10 +252,12 @@ router.post('/:id/resend', authenticate, requirePermission('prereg'), async (req
 router.get('/validate-qr/:token', async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT pr.*, h.first_name as host_first_name, h.last_name as host_last_name, vt.name as visitor_type_name
+      // No sign-in here: only what the confirmation screen shows. Check-in reads
+      // contact details, host and visitor type from the invitation itself.
+      `SELECT pr.id, pr.org_id, pr.first_name, pr.last_name, pr.company, pr.purpose, pr.invitation_status,
+              h.first_name as host_first_name, h.last_name as host_last_name
        FROM pre_registered_visitors pr
        LEFT JOIN hosts h ON pr.host_id = h.id
-       LEFT JOIN visitor_types vt ON pr.visitor_type_id = vt.id
        WHERE pr.qr_code = $1 AND pr.qr_expires_at > NOW()`,
       [req.params.token]
     );

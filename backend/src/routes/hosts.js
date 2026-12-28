@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require('../utils/db');
 const { authenticate, requirePermission, requireFeature } = require('../middleware/auth');
 const { flexAuth } = require('../middleware/apiKey');
+const { publicHosts } = require('../utils/kioskPublic');
 
 // Turn Postgres "missing column/table" errors into a precise, actionable message
 // that names the ACTUAL missing column instead of guessing (a past version blamed
@@ -19,30 +20,11 @@ function missingColumnError(err, res) {
 }
 
 // PUBLIC ENDPOINTS (must come BEFORE authenticated routes with params)
+// Who a visitor can pick at the kiosk: name, department and job title only.
+// The id is a stand-in, not the real host ID (see utils/kioskPublic.js).
 router.get('/public/:orgId', async (req, res) => {
   try {
-    const result = await db.query(
-      'SELECT id, first_name, last_name, email, phone, department, job_title FROM hosts WHERE org_id = $1 AND is_active = true ORDER BY last_name, first_name',
-      [req.params.orgId]
-    );
-    // Inherited staff shared from the parent (or siblings) — visitors can pick them too.
-    // Per-location opt-out via org_shared_staff.allowed = false. Tolerant before migration.
-    let inherited = [];
-    try {
-      const r = await db.query(
-        `SELECT h.id, h.first_name, h.last_name, h.email, h.phone, h.department, h.job_title
-         FROM hosts h
-         LEFT JOIN org_shared_staff s ON s.host_id = h.id AND s.org_id = $1
-         WHERE h.shared_with_children = TRUE AND h.is_active = TRUE
-           AND h.org_id <> $1
-           AND COALESCE(s.allowed, TRUE) = TRUE
-           AND (h.org_id = (SELECT parent_id FROM organizations WHERE id = $1)
-                OR h.org_id IN (SELECT id FROM organizations WHERE parent_id = $1))
-         ORDER BY h.last_name, h.first_name`, [req.params.orgId]);
-      inherited = r.rows;
-    } catch (e) { if (e.code !== '42703' && e.code !== '42P01') throw e; }
-    const seen = new Set(result.rows.map((h) => h.id));
-    res.json([...result.rows, ...inherited.filter((h) => !seen.has(h.id))]);
+    res.json(await publicHosts(req.params.orgId));
   } catch (err) {
     console.error('Public hosts error:', err);
     res.status(500).json({ error: 'Failed to fetch hosts' });
