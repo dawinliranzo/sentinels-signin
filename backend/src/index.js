@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 require('dotenv').config();
 
+const signIns = require('./utils/signIns');
 const authRoutes = require('./routes/auth');
 const visitRoutes = require('./routes/visits');
 const hostRoutes = require('./routes/hosts');
@@ -112,6 +113,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Something went wrong!' });
 });
 
-app.listen(PORT, () => {
-  console.log(`\uD83D\uDE80 Sentinels Kiosk API running on port ${PORT}`);
+signIns.prepare().then(() => {
+  app.listen(PORT, () => {
+    console.log(`\uD83D\uDE80 Sentinels Kiosk API running on port ${PORT}`);
+  });
+}).catch((err) => {
+  console.error('The table for sign-ins could not be prepared:', err.message);
+  process.exit(1);
 });

@@ -43,7 +43,7 @@ A professional, full-featured visitor and employee sign-in management system bui
 | Frontend | React 18 + TypeScript-ready + Zustand |
 | Backend | Node.js + Express |
 | Database | PostgreSQL |
-| Auth | JWT |
+| Auth | Sessions kept on the server |
 | Notifications | SendGrid (email) + Twilio (SMS) |
 | QR Codes | qrcode.react |
 | Charts | Recharts (ready for analytics) |

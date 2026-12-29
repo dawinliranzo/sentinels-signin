@@ -1,8 +1,6 @@
-const jwt = require('jsonwebtoken');
 const db = require('../utils/db');
+const signIns = require('../utils/signIns');
 const { hasFeature } = require('../utils/plans');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'your-super-secret-jwt-key-change-in-production';
 
 // Load the caller's organization once per request (plan, status, trial, features).
 // Any failure degrades OPEN (request allowed, req.org = null) — authentication
@@ -141,10 +139,9 @@ const authenticate = async (req, res, next) => {
       return res.status(401).json({ error: 'No token provided' });
     }
 
-    const decoded = jwt.verify(token, JWT_SECRET);
-
-    // Purpose-scoped tokens (e.g. password-change tickets) are not sessions
-    if (decoded.purpose) {
+    // Tickets for a step of the sign-in (e.g. password-change) are not sessions
+    const session = await signIns.find('session', token);
+    if (!session) {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
@@ -155,13 +152,13 @@ const authenticate = async (req, res, next) => {
     try {
       result = await db.query(
         'SELECT id, email, first_name, last_name, role, role_id, org_id, is_active FROM users WHERE id = $1',
-        [decoded.userId]
+        [session.user_id]
       );
     } catch (e) {
       if (e.code !== '42703') throw e; // role_id column not migrated yet — fall back
       result = await db.query(
         'SELECT id, email, first_name, last_name, role, org_id, is_active FROM users WHERE id = $1',
-        [decoded.userId]
+        [session.user_id]
       );
     }
 
@@ -175,11 +172,11 @@ const authenticate = async (req, res, next) => {
 
     req.user = result.rows[0];
 
-    // Org switching: the switch-org endpoint signs tokens with a different orgId.
-    // JWTs are server-signed, so a different orgId can only come from that flow.
-    if (decoded.orgId && decoded.orgId !== req.user.org_id) {
+    // Org switching: the switch-org endpoint starts a session for another organization.
+    // Sessions are kept on the server, so a different one can only come from that flow.
+    if (session.org_id && session.org_id !== req.user.org_id) {
       req.user.home_org_id = req.user.org_id;
-      req.user.org_id = decoded.orgId;
+      req.user.org_id = session.org_id;
       req.user.switched = true;
     }
 
@@ -193,11 +190,8 @@ const authenticate = async (req, res, next) => {
 
     next();
   } catch (err) {
-    // Only token problems should log the user out. A database hiccup is a 500,
+    // Only token problems (above) should log the user out. A database hiccup is a 500,
     // NOT a 401 — otherwise one bad query kicks every user out of the app.
-    if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError' || err.name === 'NotBeforeError') {
-      return res.status(401).json({ error: 'Invalid token' });
-    }
     console.error('Auth middleware error:', err);
     return res.status(500).json({ error: 'Authentication service error — check backend logs' });
   }
@@ -248,4 +242,4 @@ const requirePermission = (perm) => {
   };
 };
 
-module.exports = { authenticate, requireRole, requirePermission, hasPermission, beyondOwn, reachOf, requireFeature, loadOrg, getUserAccess, isBillingLimited, JWT_SECRET, ALL_PERMISSIONS, RECEPTIONIST_PERMISSIONS };
+module.exports = { authenticate, requireRole, requirePermission, hasPermission, beyondOwn, reachOf, requireFeature, loadOrg, getUserAccess, isBillingLimited, ALL_PERMISSIONS, RECEPTIONIST_PERMISSIONS };

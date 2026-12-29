@@ -1,12 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const db = require('../utils/db');
-const { authenticate, getUserAccess, loadOrg, isBillingLimited, JWT_SECRET } = require('../middleware/auth');
+const { authenticate, getUserAccess, loadOrg, isBillingLimited } = require('../middleware/auth');
+const signIns = require('../utils/signIns');
 const { getOrgFeatures, getOrgLimits } = require('../utils/plans');
 const { authenticator } = require('otplib');
 const QRCode = require('qrcode');
+
+const MINUTE = 60, DAY = 24 * 3600;
 
 router.post('/register', async (req, res) => {
   try {
@@ -27,7 +29,7 @@ router.post('/register', async (req, res) => {
       [org.id, email, hashedPassword, first_name, last_name, 'admin']
     );
 
-    const token = jwt.sign({ userId: userResult.rows[0].id, orgId: org.id }, JWT_SECRET, { expiresIn: '24h' });
+    const token = await signIns.start('session', { userId: userResult.rows[0].id, orgId: org.id, seconds: DAY });
 
     res.status(201).json({
       token,
@@ -61,17 +63,17 @@ router.post('/login', async (req, res) => {
 
     // Temporary password -> must set a new one before anything else
     if (user.must_change_password) {
-      const changeToken = jwt.sign({ userId: user.id, orgId: user.org_id, purpose: 'password-change' }, JWT_SECRET, { expiresIn: '15m' });
+      const changeToken = await signIns.start('password-change', { userId: user.id, seconds: 15 * MINUTE });
       return res.json({ must_change_password: true, change_token: changeToken });
     }
 
     // MFA enabled -> require the authenticator code before issuing a session
     if (user.mfa_enabled && user.mfa_secret) {
-      const mfaToken = jwt.sign({ userId: user.id, orgId: user.org_id, purpose: 'mfa' }, JWT_SECRET, { expiresIn: '5m' });
+      const mfaToken = await signIns.start('mfa', { userId: user.id, seconds: 5 * MINUTE });
       return res.json({ mfa_required: true, mfa_token: mfaToken });
     }
 
-    const token = jwt.sign({ userId: user.id, orgId: user.org_id }, JWT_SECRET, { expiresIn: '24h' });
+    const token = await signIns.start('session', { userId: user.id, orgId: user.org_id, seconds: DAY });
 
     // Org enforces MFA but this user hasn't set it up yet -> flag it
     const orgSettings = orgResult.rows[0]?.settings || {};
@@ -106,17 +108,12 @@ router.post('/set-password', async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 8 characters' });
     }
 
-    let decoded;
-    try {
-      decoded = jwt.verify(token, JWT_SECRET);
-    } catch {
+    const ticket = await signIns.find('password-change', token);
+    if (!ticket) {
       return res.status(401).json({ error: 'Session expired — please sign in again' });
     }
-    if (decoded.purpose !== 'password-change') {
-      return res.status(401).json({ error: 'Invalid token' });
-    }
 
-    const result = await db.query('SELECT * FROM users WHERE id = $1 AND is_active = true', [decoded.userId]);
+    const result = await db.query('SELECT * FROM users WHERE id = $1 AND is_active = true', [ticket.user_id]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'User not found' });
     }
@@ -129,11 +126,12 @@ router.post('/set-password', async (req, res) => {
 
     const hashed = await bcrypt.hash(String(password), 10);
     await db.query('UPDATE users SET password_hash = $1, must_change_password = false WHERE id = $2', [hashed, user.id]);
+    await signIns.end(token);
 
     // Password changed — if the org enforces MFA and the user hasn't set it up, flag it
     const orgResult = await db.query('SELECT * FROM organizations WHERE id = $1', [user.org_id]);
     const orgSettings = orgResult.rows[0]?.settings || {};
-    const sessionToken = jwt.sign({ userId: user.id, orgId: user.org_id }, JWT_SECRET, { expiresIn: '24h' });
+    const sessionToken = await signIns.start('session', { userId: user.id, orgId: user.org_id, seconds: DAY });
 
     res.json({
       token: sessionToken,
@@ -279,7 +277,7 @@ router.post('/switch-org', authenticate, async (req, res) => {
       return res.status(404).json({ error: 'Organization not found or not active' });
     }
 
-    const token = jwt.sign({ userId: req.user.id, orgId: org_id }, JWT_SECRET, { expiresIn: '24h' });
+    const token = await signIns.start('session', { userId: req.user.id, orgId: org_id, seconds: DAY });
     res.json({ token, org_name: orgResult.rows[0].name });
   } catch (err) {
     console.error(err);
@@ -308,17 +306,12 @@ router.patch('/me/preferences', authenticate, async (req, res) => {
 router.post('/mfa/login', async (req, res) => {
   try {
     const { mfa_token, code } = req.body;
-    let payload;
-    try {
-      payload = jwt.verify(mfa_token, JWT_SECRET);
-    } catch (e) {
+    const ticket = await signIns.find('mfa', mfa_token);
+    if (!ticket) {
       return res.status(401).json({ error: 'MFA session expired — log in again' });
     }
-    if (payload.purpose !== 'mfa') {
-      return res.status(401).json({ error: 'Invalid MFA session' });
-    }
 
-    const result = await db.query('SELECT * FROM users WHERE id = $1', [payload.userId]);
+    const result = await db.query('SELECT * FROM users WHERE id = $1', [ticket.user_id]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'User not found' });
     }
@@ -328,9 +321,10 @@ router.post('/mfa/login', async (req, res) => {
     if (!valid) {
       return res.status(401).json({ error: 'Invalid authentication code' });
     }
+    await signIns.end(mfa_token);
 
     const orgResult = await db.query('SELECT * FROM organizations WHERE id = $1', [user.org_id]);
-    const token = jwt.sign({ userId: user.id, orgId: user.org_id }, JWT_SECRET, { expiresIn: '24h' });
+    const token = await signIns.start('session', { userId: user.id, orgId: user.org_id, seconds: DAY });
 
     res.json({
       token,
