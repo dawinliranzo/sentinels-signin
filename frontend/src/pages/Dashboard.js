@@ -9,6 +9,7 @@ import {
 import api from '../utils/api';
 import { toast } from '../utils/toast';
 import { useStore } from '../utils/store';
+import { can } from '../utils/access';
 
 const EXPORT_TYPES = [
   { key: 'visits', label: 'Visits Log', desc: 'Full visitor sign-in records for a date range' },
@@ -40,6 +41,8 @@ function rangeToDates(rangeKey) {
 export default function Dashboard() {
   const navigate = useNavigate();
   const org = useStore((s) => s.organization);
+  const user = useStore((s) => s.user);
+  const seesVisits = can(user, 'visits');
   const [showEvac, setShowEvac] = useState(false);
   const [evacList, setEvacList] = useState([]);
   const [exporting, setExporting] = useState(false);
@@ -151,14 +154,14 @@ export default function Dashboard() {
   // Security feeds — refresh every 15s so the guard desk stays current
   const { data: alerts } = useQuery('alerts-today', () =>
     api.get('/visits/alerts/today').then(r => r.data),
-    { refetchInterval: 30000, retry: false }
+    { refetchInterval: 30000, retry: false, enabled: seesVisits }
   );
 
   // Entry alerts — anti-passback blocks + UniFi tailgating mismatches
   // (silently empty until migration-security-groups.txt has been run)
   const { data: entryAlertsRaw, refetch: refetchEntryAlerts } = useQuery('security-alerts', () =>
     api.get('/security/alerts').then(r => r.data),
-    { refetchInterval: 30000, retry: false }
+    { refetchInterval: 30000, retry: false, enabled: can(user, 'security') }
   );
   const entryAlerts = (Array.isArray(entryAlertsRaw) ? entryAlertsRaw : []).filter(a => !a.acknowledged_at);
   const ackEntryAlert = async (id) => {
@@ -166,7 +169,7 @@ export default function Dashboard() {
   };
   const { data: activeVisits } = useQuery('active-visits', () =>
     api.get('/visits/active').then(r => r.data),
-    { refetchInterval: 15000, retry: false }
+    { refetchInterval: 15000, retry: false, enabled: seesVisits }
   );
 
   // Visit detail modal (click any visitor name/photo anywhere on the dashboard)
@@ -212,7 +215,7 @@ export default function Dashboard() {
   // Watchlist size for the quick-action badge (silently empty if unavailable)
   const { data: watchlistFlags } = useQuery('watchlist-count', () =>
     api.get('/flags').then(r => r.data),
-    { refetchInterval: 60000, retry: false }
+    { refetchInterval: 60000, retry: false, enabled: seesVisits }
   );
   const activeFlagCount = (watchlistFlags || []).filter(f => f.is_active).length;
 
@@ -232,6 +235,13 @@ export default function Dashboard() {
     { title: 'Active Hosts', value: stats?.active_hosts || 0, icon: Building2, color: '#2ECC71', link: '/hosts' },
   ];
 
+  const quickActions = [
+    { label: 'Add New Host', icon: Users, action: () => navigate('/hosts'), color: 'var(--brand)', show: can(user, 'hosts') },
+    { label: 'View Evacuation List', icon: Bell, action: openEvacuation, color: 'var(--accent)', show: seesVisits },
+    { label: 'Export Reports', icon: TrendingUp, action: () => setShowExport(true), color: '#9B59B6', show: seesVisits || can(user, 'reports') },
+    { label: 'Kiosk Settings', icon: Clock, action: () => navigate('/settings'), color: '#2ECC71', show: can(user, 'settings') },
+  ].filter((action) => action.show);
+
   return (
     <div>
       {/* Header */}
@@ -241,11 +251,11 @@ export default function Dashboard() {
             Dashboard
           </h1>
           <p style={{ color: '#64748B', fontSize: 15 }}>
-            Overview of your visitor activity
+            {seesVisits ? 'Overview of your visitor activity' : 'Your role does not include visits, so visitors are not shown here'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-          <button
+          {seesVisits && <button
             onClick={() => navigate('/watchlist')}
             title="View flagged visitors (watchlist & blacklist)"
             style={{
@@ -261,8 +271,8 @@ export default function Dashboard() {
                 {activeFlagCount}
               </span>
             )}
-          </button>
-          <button
+          </button>}
+          {can(user, 'prereg') && <button
             onClick={() => navigate('/pre-registered')}
             style={{
               padding: '12px 24px', borderRadius: 12,
@@ -272,7 +282,7 @@ export default function Dashboard() {
             }}
           >
             <Calendar size={18} /> Pre-Register Visitor
-          </button>
+          </button>}
           <button
             onClick={() => window.open(org?.id ? `/kiosk?org=${org.id}` : '/kiosk', '_blank')}
             style={{
@@ -288,7 +298,7 @@ export default function Dashboard() {
       </div>
 
       {/* Stats Grid — clickable */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 20, marginBottom: 32 }}>
+      {seesVisits && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 20, marginBottom: 32 }}>
         {statCards.map((card, i) => (
           <div
             key={i}
@@ -318,7 +328,7 @@ export default function Dashboard() {
             <div style={{ fontSize: 14, color: '#64748B' }}>{card.title}</div>
           </div>
         ))}
-      </div>
+      </div>}
 
       {/* Security Alerts — watchlist/blacklist arrivals, staff notes, overstays */}
       {hasAlerts && (
@@ -451,7 +461,7 @@ export default function Dashboard() {
       {/* Two Column Layout */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 24 }}>
         {/* Recent Visits */}
-        <div style={{
+        {seesVisits && <div style={{
           background: '#fff', borderRadius: 20, padding: 24,
           boxShadow: '0 4px 20px rgba(0,0,0,0.05)', border: '1px solid #E2E8F0'
         }}>
@@ -510,21 +520,16 @@ export default function Dashboard() {
               </div>
             ))}
           </div>
-        </div>
+        </div>}
 
         {/* Quick Actions */}
-        <div style={{
+        {quickActions.length > 0 && <div style={{
           background: '#fff', borderRadius: 20, padding: 24,
           boxShadow: '0 4px 20px rgba(0,0,0,0.05)', border: '1px solid #E2E8F0'
         }}>
           <h3 style={{ fontSize: 18, fontWeight: 700, color: '#0F172A', marginBottom: 20 }}>Quick Actions</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {[
-              { label: 'Add New Host', icon: Users, action: () => navigate('/hosts'), color: 'var(--brand)' },
-              { label: 'View Evacuation List', icon: Bell, action: openEvacuation, color: 'var(--accent)' },
-              { label: 'Export Reports', icon: TrendingUp, action: () => setShowExport(true), color: '#9B59B6' },
-              { label: 'Kiosk Settings', icon: Clock, action: () => navigate('/settings'), color: '#2ECC71' },
-            ].map((action, i) => (
+            {quickActions.map((action, i) => (
               <button
                 key={i}
                 onClick={action.action}
@@ -548,7 +553,7 @@ export default function Dashboard() {
               </button>
             ))}
           </div>
-        </div>
+        </div>}
       </div>
 
       {/* Export Options Modal */}

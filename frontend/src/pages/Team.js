@@ -3,6 +3,7 @@ import { useStore } from '../utils/store';
 import { Users, UserPlus, Shield, ShieldCheck, ShieldOff, Info, Plus, Trash2, KeyRound, Pencil } from 'lucide-react';
 import api from '../utils/api';
 import { toast } from '../utils/toast';
+import { canGive } from '../utils/access';
 
 const inputStyle = {
   width: '100%', padding: '12px 16px', borderRadius: 10,
@@ -35,8 +36,14 @@ export default function Team() {
   const canManage = user?.role === 'admin' || user?.role === 'super_admin' || user?.switched || (user?.permissions || []).includes('team');
   const isSuper = user?.role === 'super_admin';
 
+  // Nobody can give more access than they have, so those choices are switched off
+  const givesReception = canGive(user, ['visits', 'prereg']);
+  const givesAdmin = canGive(user, PERMISSION_OPTIONS.map((p) => p.key));
+  const givesRole = (r) => canGive(user, r.permissions || []);
+  const firstRole = givesReception ? 'receptionist' : '';
+
   const [team, setTeam] = useState([]);
-  const [newUser, setNewUser] = useState({ first_name: '', last_name: '', email: '', role: 'receptionist' });
+  const [newUser, setNewUser] = useState({ first_name: '', last_name: '', email: '', role: firstRole });
   const [teamMsg, setTeamMsg] = useState(null);
   const [tempPw, setTempPw] = useState(null);
   const [savingUser, setSavingUser] = useState(false);
@@ -125,6 +132,10 @@ export default function Team() {
       toast('Fill in name and email for the new user', 'error');
       return;
     }
+    if (!newUser.role) {
+      toast('Choose a role for the new user', 'error');
+      return;
+    }
     setSavingUser(true);
     setTeamMsg(null);
     setTempPw(null);
@@ -137,7 +148,7 @@ export default function Team() {
         payload.role = 'receptionist';
       }
       const res = await api.post('/users', payload);
-      setNewUser({ first_name: '', last_name: '', email: '', role: 'receptionist' });
+      setNewUser({ first_name: '', last_name: '', email: '', role: firstRole });
       setTempPw({ email: res.data.email, password: res.data.temp_password, emailed: res.data.invite_sent, emailError: res.data.email_error });
       loadTeam();
     } catch (err) {
@@ -238,19 +249,21 @@ export default function Team() {
           <input type="text" placeholder="Last name" value={newUser.last_name} onChange={(e) => setNewUser({...newUser, last_name: e.target.value})} style={inputStyle} />
           <input type="email" placeholder="Email" value={newUser.email} onChange={(e) => setNewUser({...newUser, email: e.target.value})} style={inputStyle} />
           <select value={newUser.role} onChange={(e) => setNewUser({...newUser, role: e.target.value})} style={{ ...inputStyle, background: '#fff' }}>
-            <option value="receptionist">Receptionist</option>
-            <option value="admin">Admin</option>
+            {!givesReception && <option value="">Choose a role…</option>}
+            <option value="receptionist" disabled={!givesReception}>Receptionist</option>
+            <option value="admin" disabled={!givesAdmin}>Admin</option>
             {roles.length > 0 && (
               <optgroup label="Custom roles">
                 {roles.map(r => (
-                  <option key={r.id} value={`custom:${r.id}`}>{r.name}</option>
+                  <option key={r.id} value={`custom:${r.id}`} disabled={!givesRole(r)}>{r.name}</option>
                 ))}
               </optgroup>
             )}
           </select>
         </div>
         <div style={{ fontSize: 12, color: '#64748B', marginBottom: 12 }}>
-          They'll receive an email with an 8-character temporary password and be asked to set their own on first sign-in
+          They'll receive an email with an 8-character temporary password and be asked to set their own on first sign-in.
+          {!givesAdmin && ' You can only give access that you have yourself.'}
         </div>
         {teamMsg && (
           <div style={{ fontSize: 13, fontWeight: 600, color: teamMsg.ok ? '#166534' : '#991B1B', marginBottom: 12 }}>{teamMsg.text}</div>
@@ -323,7 +336,7 @@ export default function Team() {
                   {/* Role picker — built-in roles + your custom roles; own role locked */}
                   <select
                     value={u.role_id ? `custom:${u.role_id}` : u.role}
-                    disabled={u.id === user?.id || (u.role === 'super_admin' && !isSuper)}
+                    disabled={u.id === user?.id || u.manageable === false || (u.role === 'super_admin' && !isSuper)}
                     onChange={(e) => {
                       const val = e.target.value;
                       if (val.startsWith('custom:')) {
@@ -336,20 +349,20 @@ export default function Team() {
                         setConfirm({ action: 'role', userId: u.id, user: u, role: val });
                       }
                     }}
-                    title={u.id === user?.id ? 'You cannot change your own role' : 'Change role'}
+                    title={u.id === user?.id ? 'You cannot change your own role' : u.manageable === false ? 'This person has more access than you' : 'Change role'}
                     style={{
                       fontSize: 12, fontWeight: 600, padding: '4px 8px', borderRadius: 8,
                       border: '1px solid #E2E8F0', background: '#fff', color: '#334155',
-                      cursor: (u.id === user?.id || (u.role === 'super_admin' && !isSuper)) ? 'not-allowed' : 'pointer'
+                      cursor: (u.id === user?.id || u.manageable === false || (u.role === 'super_admin' && !isSuper)) ? 'not-allowed' : 'pointer'
                     }}
                   >
-                    <option value="receptionist">Receptionist</option>
-                    <option value="admin">Admin</option>
+                    <option value="receptionist" disabled={!givesReception}>Receptionist</option>
+                    <option value="admin" disabled={!givesAdmin}>Admin</option>
                     {(isSuper || u.role === 'super_admin') && <option value="super_admin">Super Admin</option>}
                     {roles.length > 0 && (
                       <optgroup label="Custom roles">
                         {roles.map(r => (
-                          <option key={r.id} value={`custom:${r.id}`}>{r.name}</option>
+                          <option key={r.id} value={`custom:${r.id}`} disabled={!givesRole(r)}>{r.name}</option>
                         ))}
                       </optgroup>
                     )}
@@ -361,7 +374,9 @@ export default function Team() {
                   )}
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {u.manageable === false ? (
+                <span style={{ fontSize: 13, color: '#64748B' }}>Has more access than you</span>
+              ) : <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button onClick={() => setConfirm({ action: 'resetPw', userId: u.id, user: u })}
                   style={{ padding: '8px 14px', borderRadius: 8, background: '#FEF3C7', border: 'none', color: '#92400E', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
                   Reset Password
@@ -385,7 +400,7 @@ export default function Team() {
                     {u.is_active ? 'Deactivate' : 'Reactivate'}
                   </button>
                 )}
-              </div>
+              </div>}
             </div>
 
             {/* Inline confirm bar — replaces all browser popups */}
@@ -450,7 +465,7 @@ export default function Team() {
                 background: roleForm.permissions.includes(p.key) ? 'var(--brand-wash)' : '#fff',
                 border: roleForm.permissions.includes(p.key) ? '1px solid var(--brand-border)' : '1px solid #E2E8F0'
               }}>
-                <input type="checkbox" checked={roleForm.permissions.includes(p.key)} onChange={() => togglePerm(p.key)} />
+                <input type="checkbox" checked={roleForm.permissions.includes(p.key)} disabled={!canGive(user, [p.key])} onChange={() => togglePerm(p.key)} />
                 {p.label}
               </label>
             ))}
@@ -468,7 +483,7 @@ export default function Team() {
                 <span style={{ fontWeight: 700, fontSize: 14, color: '#0F172A' }}>{r.name}</span>
                 <span style={{ fontSize: 12, color: '#64748B', marginLeft: 8 }}>{r.member_count} member{Number(r.member_count) !== 1 ? 's' : ''}</span>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              {r.editable === false ? <span style={{ fontSize: 12, color: '#64748B' }}>{r.id === user?.role_id ? 'Your own role' : 'Has functions you do not have'}</span> : <div style={{ display: 'flex', gap: 6 }}>
                 <button
                   onClick={() => setEditingRole(editingRole?.id === r.id ? null : { id: r.id, name: r.name, permissions: [...(r.permissions || [])] })}
                   title="Edit role name and functions"
@@ -491,7 +506,7 @@ export default function Team() {
                 }}>
                 <Trash2 size={13} /> Delete
               </button>
-              </div>
+              </div>}
             </div>
             {editingRole?.id === r.id ? (
               <div style={{ marginTop: 10, padding: '12px 14px', background: '#fff', borderRadius: 10, border: '2px solid var(--brand-border)' }}>
@@ -500,7 +515,7 @@ export default function Team() {
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 6, marginBottom: 12 }}>
                   {PERMISSION_OPTIONS.map(pp => (
                     <label key={pp.key} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#334155', cursor: 'pointer' }}>
-                      <input type="checkbox" checked={editingRole.permissions.includes(pp.key)} onChange={() => toggleEditPerm(pp.key)} />
+                      <input type="checkbox" checked={editingRole.permissions.includes(pp.key)} disabled={!canGive(user, [pp.key])} onChange={() => toggleEditPerm(pp.key)} />
                       {pp.label}
                     </label>
                   ))}
