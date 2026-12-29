@@ -212,19 +212,34 @@ const requireRole = (...roles) => {
   };
 };
 
+// Whether requirePermission would let this user through. For routes that hold
+// back part of a reply instead of refusing it.
+const hasPermission = async (user, perm) => {
+  // Switched sessions were explicitly granted support access by a super admin —
+  // they get full access inside the customer org regardless of their home role.
+  if (user.switched || user.role === 'admin' || user.role === 'super_admin') return true;
+  return (await getUserAccess(user)).permissions.includes(perm);
+};
+
+// Managing people: access goes no further than one's own. Answers with the
+// permissions that go beyond it (none = allowed).
+const beyondOwn = async (user, permissions) => {
+  user.own ||= user.switched ? ALL_PERMISSIONS : (await getUserAccess(user)).permissions;
+  return permissions.filter((p) => (p === 'super' ? user.role !== 'super_admin' : ALL_PERMISSIONS.includes(p) && !user.own.includes(p)));
+};
+// The permissions of an account, as counted when someone else manages it
+const reachOf = async (account) => {
+  if (account.role === 'super_admin') return [...ALL_PERMISSIONS, 'super'];
+  return account.role === 'receptionist' ? (await getUserAccess(account)).permissions : ALL_PERMISSIONS;
+};
+
 // Permission guard that understands custom roles.
 // Admins/super admins pass everything; custom role checks its permission list;
 // receptionists pass only visits/prereg.
 const requirePermission = (perm) => {
   return async (req, res, next) => {
     try {
-      // Switched sessions were explicitly granted support access by a super admin —
-      // they get full access inside the customer org regardless of their home role.
-      if (req.user.switched) return next();
-      const { permissions } = await getUserAccess(req.user);
-      if (req.user.role === 'admin' || req.user.role === 'super_admin' || permissions.includes(perm)) {
-        return next();
-      }
+      if (await hasPermission(req.user, perm)) return next();
       return res.status(403).json({ error: 'Insufficient permissions' });
     } catch (err) {
       console.error('Permission check failed:', err);
@@ -233,4 +248,4 @@ const requirePermission = (perm) => {
   };
 };
 
-module.exports = { authenticate, requireRole, requirePermission, requireFeature, loadOrg, getUserAccess, isBillingLimited, JWT_SECRET, ALL_PERMISSIONS, RECEPTIONIST_PERMISSIONS };
+module.exports = { authenticate, requireRole, requirePermission, hasPermission, beyondOwn, reachOf, requireFeature, loadOrg, getUserAccess, isBillingLimited, JWT_SECRET, ALL_PERMISSIONS, RECEPTIONIST_PERMISSIONS };

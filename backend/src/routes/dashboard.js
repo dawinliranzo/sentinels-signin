@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../utils/db');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, hasPermission } = require('../middleware/auth');
 
 router.get('/stats', authenticate, async (req, res) => {
   try {
@@ -31,9 +31,11 @@ router.get('/stats', authenticate, async (req, res) => {
       [orgId]
     );
 
-    // Recent visits (last 10) — device name tells you WHICH kiosk they used
-    let recentResult;
-    try {
+    // Recent visits (last 10) — device name tells you WHICH kiosk they used.
+    // These are whole visitor records, so they need the same function as the
+    // Visits page. Everyone else gets the counts only.
+    let recentResult = { rows: [] };
+    if (await hasPermission(req.user, 'visits')) try {
       recentResult = await db.query(
         `SELECT v.*, h.first_name as host_first_name, h.last_name as host_last_name,
                 d.name as device_name

@@ -3,12 +3,29 @@ const router = express.Router();
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('../utils/db');
-const { authenticate, requireRole, requirePermission, loadOrg } = require('../middleware/auth');
+const { authenticate, requirePermission, beyondOwn, reachOf, loadOrg } = require('../middleware/auth');
 const { checkUserCap } = require('../utils/limits');
 const { sendEmail } = require('../utils/notifications');
 
 // All routes: logged-in org admin (or super admin), scoped to their own org
 router.use(authenticate, requirePermission('team'));
+
+// Managing an account needs at least the access that account has
+const mayGive = async (req, account) => (await beyondOwn(req.user, await reachOf(account))).length === 0;
+const TOO_MUCH = { error: 'You can only give access that you have yourself.', code: 'MORE_ACCESS' };
+const NOT_YOURS = { error: 'This person has more access than you. Ask an administrator.', code: 'MORE_ACCESS' };
+router.param('id', async (req, res, next, id) => {
+  try {
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return res.status(404).json({ error: 'User not found' });
+    const r = await db.query('SELECT * FROM users WHERE id = $1 AND org_id = $2', [id, req.user.org_id]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'User not found' });
+    if (!(await mayGive(req, r.rows[0]))) return res.status(403).json(NOT_YOURS);
+    next();
+  } catch (err) {
+    console.error('Team access check failed:', err);
+    res.status(500).json({ error: 'Permission check failed' });
+  }
+});
 
 // 8-char temporary password from an unambiguous alphabet (easy to read & type)
 const TEMP_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -56,7 +73,9 @@ router.get('/', async (req, res) => {
          WHERE u.org_id = $1 ORDER BY u.first_name, u.last_name`,
         [req.user.org_id]
       );
-      return res.json(result.rows);
+      const rows = [];
+      for (const u of result.rows) rows.push({ ...u, manageable: await mayGive(req, u) });
+      return res.json(rows);
     } catch (e) {
       if (e.code !== '42703' && e.code !== '42P01') throw e; // roles migration not run yet
       const result = await db.query(
@@ -94,6 +113,8 @@ router.post('/', async (req, res) => {
         throw e;
       }
     }
+
+    if (!(await mayGive(req, { role: safeRole, role_id: roleId }))) return res.status(403).json(TOO_MUCH);
 
     const existing = await db.query('SELECT id FROM users WHERE email = $1', [email.toLowerCase()]);
     if (existing.rows.length > 0) {
@@ -259,6 +280,7 @@ router.patch('/:id/role', async (req, res) => {
         throw e;
       }
       if (!roleRow) return res.status(404).json({ error: 'Custom role not found' });
+      if (!(await mayGive(req, { role: target.role, role_id: custom_role_id }))) return res.status(403).json(TOO_MUCH);
       await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [custom_role_id, req.params.id]);
       return res.json({ id: req.params.id, email: target.email, role: target.role, role_id: custom_role_id, custom_role_name: roleRow.name });
     }
@@ -269,6 +291,8 @@ router.patch('/:id/role', async (req, res) => {
     if (role === 'super_admin' && req.user.role !== 'super_admin') {
       return res.status(403).json({ error: 'Only a super admin can grant or change a super admin role' });
     }
+
+    if (!(await mayGive(req, { role }))) return res.status(403).json(TOO_MUCH);
 
     // Built-in role assignment clears any custom role
     try {
